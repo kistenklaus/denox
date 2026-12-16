@@ -4,6 +4,7 @@
 #include "denox/common/TensorDataType.hpp"
 #include "denox/common/TensorFormat.hpp"
 #include "denox/compiler/Options.hpp"
+#include "denox/compiler/implement/shaders/conv/SubpixelConv.hpp"
 #include "denox/diag/invalid_state.hpp"
 #include "denox/io/fs/File.hpp"
 #include "denox/memory/container/uvec2.hpp"
@@ -892,14 +893,14 @@ ConcatConvCMShader::ConcatConvCMShader(spirv::GlslCompiler *compiler,
         std::move(b), std::move(out));
   }
 }
-// sub-pixel decomposition: [begin, end) of the 3x3 taps summed into each 2x2
-// tap, per output phase
-static constexpr uint32_t SUBPIXEL_TAPS[2][2][2] = {{{0, 1}, {1, 3}},
-                                                    {{0, 2}, {2, 3}}};
-
 bool ConcatConvCMShader::upsamplesA(unsigned int pattern) const {
   return pattern == m_A_upsample_concat_conv_pattern ||
          pattern == m_A_upsample_concat_conv_activation_pattern;
+}
+
+bool ConcatConvCMShader::upsamplesB(unsigned int pattern) const {
+  return pattern == m_B_upsample_concat_conv_pattern ||
+         pattern == m_B_upsample_concat_conv_activation_pattern;
 }
 
 std::size_t ConcatConvCMShader::parameterMemorySize(
@@ -912,11 +913,17 @@ std::size_t ConcatConvCMShader::parameterMemorySize(
   assert(op.tag() == ComputeOpKind::Conv);
   const auto &conv = op.conv();
   std::size_t elemCount = conv->W->shape().elemCount();
-  if (upsamplesA(pattern)) {
-    const auto &a = graph.get(match[m_patternHandles[pattern].a]);
-    const std::size_t A_C = a.channels.constant();
-    const std::size_t K = conv->W->shape().k;
-    elemCount += (4 * 2 * 2 - 3 * 3) * A_C * K;
+  if (upsamplesA(pattern) || upsamplesB(pattern)) {
+    const auto &handles = m_patternHandles[pattern];
+    const auto &upsampled =
+        graph.get(match[upsamplesA(pattern) ? handles.a : handles.b]);
+    const memory::FilterShape shape = subpixel::phase_shape(
+        {conv->W->shape().s, conv->W->shape().r,
+         static_cast<unsigned int>(upsampled.channels.constant()),
+         conv->W->shape().k},
+        conv->padding);
+    elemCount += 4 * shape.elemCount() -
+                 conv->W->shape().elemCount() / conv->W->shape().c * shape.c;
   }
   if (conv->B != nullptr) {
     elemCount += conv->B->shape();
@@ -931,8 +938,12 @@ memory::vector<unsigned int> ConcatConvCMShader::acceptMatch(
     [[maybe_unused]] const algorithm::ConstGraphMatch<TensorInstance, ComputeOp>
         &match) const {
   const auto &patternHandles = m_patternHandles[pattern];
-  [[maybe_unused]] const auto &a = opGraph.get(match[patternHandles.a]);
-  [[maybe_unused]] const auto &b = opGraph.get(match[patternHandles.b]);
+  // the shader's A is the upsampled input
+  const bool swapped = upsamplesB(pattern);
+  [[maybe_unused]] const auto &a =
+      opGraph.get(match[swapped ? patternHandles.b : patternHandles.a]);
+  [[maybe_unused]] const auto &b =
+      opGraph.get(match[swapped ? patternHandles.a : patternHandles.b]);
   [[maybe_unused]] const auto &conv =
       opGraph.get(match[patternHandles.conv]).conv();
   [[maybe_unused]] const auto &out = opGraph.get(match[patternHandles.out]);
@@ -951,7 +962,11 @@ memory::vector<unsigned int> ConcatConvCMShader::acceptMatch(
     static constexpr size_t MAX_KTILE_OVERALLOCATION = 2;
     const auto &config = m_configs[c];
 
-    const uint32_t A_RSC = upsamplesA(pattern) ? 2 * 2 * A_C : R * S * A_C;
+    const uint32_t A_RSC =
+        upsamplesA(pattern) || swapped
+            ? subpixel::phase_shape({S, R, A_C, K}, conv->padding).elemCount() /
+                  K
+            : R * S * A_C;
     const uint32_t B_RSC = R * S * B_C;
 
     const uint32_t A_ktile = config.a_cm_k * config.a_sg_k;
@@ -1059,7 +1074,7 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     memory::optional<ActivationFunction> activationFunction,
     memory::uvec2 kernelSize, memory::uvec2 padding, memory::uvec2 stride,
     bool bias, const ConcatConvConfig &config, bool A_subpixel,
-    uint32_t B_scalingFactor, bool subgroupControl,
+    bool subgroupControl,
     //
     memory::FilterLayout *out_A_filterLayout,
     memory::FilterLayout *out_B_filterLayout,
@@ -1143,8 +1158,6 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     shader.define("ACTIVATION_NONE");
   }
 
-  shader.define("B_SCALING_FACTOR", B_scalingFactor);
-
   memory::FilterLayout A_filterLayout = memory::FilterLayout::RSCK;
   if ((A_C % config.a_cm_k == 0) &&
       ((config.a_cm_k == 8) || (config.a_cm_k == 16))) {
@@ -1227,9 +1240,12 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
   }
 
   if (A_subpixel) {
-    shader.define("A_SUBPIXEL");
     const memory::FilterDescriptor phaseDesc{
-        {2, 2, A_C, K}, A_filterLayout, memory::Dtype::F16};
+        subpixel::phase_shape({kernelSize.y, kernelSize.x, A_C, K}, padding),
+        A_filterLayout, memory::Dtype::F16};
+    shader.define("A_SUBPIXEL");
+    shader.define("A_TAPS_X", phaseDesc.shape.s);
+    shader.define("A_TAPS_Y", phaseDesc.shape.r);
     const std::size_t fstypeSize = A_filterLayout.isVectorized() ? 16 : 2;
     shader.define("A_FILTER_PHASE_SIZE", phaseDesc.byteSize() / fstypeSize);
   }
@@ -1314,8 +1330,11 @@ void ConcatConvCMShader::implement(
 
   const auto &patternHandles = m_patternHandles[pattern];
   memory::EdgeId convId = match[patternHandles.conv];
-  memory::NodeId aId = match[patternHandles.a];
-  memory::NodeId bId = match[patternHandles.b];
+  // the shader's A is the upsampled input
+  const bool swapped = upsamplesB(pattern);
+  const bool A_subpixel = upsamplesA(pattern) || swapped;
+  memory::NodeId aId = match[swapped ? patternHandles.b : patternHandles.a];
+  memory::NodeId bId = match[swapped ? patternHandles.a : patternHandles.b];
   // memory::NodeId inId = match[patternHandles.in];
   memory::NodeId outId = match[patternHandles.out];
 
@@ -1331,23 +1350,15 @@ void ConcatConvCMShader::implement(
 
   const ComputeOpConv &conv = op.conv();
 
-  const bool A_subpixel = upsamplesA(pattern);
   uint32_t A_scalingFactor = 1;
+  uint32_t B_scalingFactor = 1;
   if (A_subpixel) {
     assert(patternHandles.upsample.has_value());
-    A_scalingFactor =
+    const uint32_t factor =
         opGraph.get(match[*patternHandles.upsample]).upsample().scalingFactor;
-    assert(A_scalingFactor == 2);
+    assert(factor == 2);
+    (swapped ? B_scalingFactor : A_scalingFactor) = factor;
   }
-
-  uint32_t B_scalingFactor = 1;
-  if (pattern == m_B_upsample_concat_conv_activation_pattern ||
-      pattern == m_B_upsample_concat_conv_pattern) {
-    assert(patternHandles.upsample.has_value());
-    B_scalingFactor =
-        opGraph.get(match[*patternHandles.upsample]).upsample().scalingFactor;
-  }
-  assert(B_scalingFactor == 1);
 
   memory::optional<ActivationFunction> activationFunction;
   if (patternHandles.relu.has_value()) {
@@ -1374,7 +1385,7 @@ void ConcatConvCMShader::implement(
       activationFunction,                                      //
       memory::uvec2(conv->W->shape().r, conv->W->shape().s),   //
       conv->padding, conv->stride, conv->B != nullptr, config, //
-      A_subpixel, B_scalingFactor, m_subgroupControl,          //
+      A_subpixel, m_subgroupControl,                           //
       &A_filterLayout, &B_filterLayout, &biasLayout);
 
   std::uint32_t tileX = config.cm_n * config.sg_n * config.wg_n;
@@ -1397,6 +1408,9 @@ void ConcatConvCMShader::implement(
   dispatch.setFixedSubgroupSize(config.subgroupSize);
 
   assert(A_C + B_C == conv->W->shape().c);
+  // input channel offsets of A and B in W
+  const uint32_t A_c0 = swapped ? B_C : 0;
+  const uint32_t B_c0 = swapped ? 0 : A_C;
 
   memory::FilterDescriptor A_filterDesc{
       {S, R, A_C, K},
@@ -1405,54 +1419,30 @@ void ConcatConvCMShader::implement(
   };
   std::size_t A_filterSize = A_filterDesc.byteSize();
   if (A_subpixel) {
-    A_filterDesc.shape = {2, 2, A_C, K};
+    A_filterDesc.shape =
+        subpixel::phase_shape(A_filterDesc.shape, conv->padding);
     A_filterSize = 4 * A_filterDesc.byteSize();
   }
   TensorId A_filterTensor = impl.createParameter(
       A_filterSize, TensorDataType::Float16, TensorStorage::StorageBuffer,
       TensorFormat::Optimal,
-      [W = conv->W, desc = A_filterDesc,
-       A_subpixel]() -> std::vector<std::byte> {
-        if (!A_subpixel) {
-          memory::FilterTensor filter{desc};
-          for (uint32_t r = 0; r < desc.shape.r; ++r) {
-            for (uint32_t s = 0; s < desc.shape.s; ++s) {
-              for (uint32_t c = 0; c < desc.shape.c; ++c) {
-                for (uint32_t k = 0; k < desc.shape.k; ++k) {
-                  filter.at(s, r, c, k) = W->at(s, r, c, k);
-                }
+      [W = conv->W, desc = A_filterDesc, A_subpixel, A_c0,
+       padding = conv->padding]() -> std::vector<std::byte> {
+        if (A_subpixel) {
+          return subpixel::pack(*W, padding, desc, A_c0);
+        }
+        memory::FilterTensor filter{desc};
+        for (uint32_t r = 0; r < desc.shape.r; ++r) {
+          for (uint32_t s = 0; s < desc.shape.s; ++s) {
+            for (uint32_t c = 0; c < desc.shape.c; ++c) {
+              for (uint32_t k = 0; k < desc.shape.k; ++k) {
+                filter.at(s, r, c, k) = W->at(s, r, c + A_c0, k);
               }
             }
           }
-          return std::vector<std::byte>(filter.span().begin(),
-                                        filter.span().end());
         }
-        std::vector<std::byte> raw;
-        raw.reserve(4 * desc.byteSize());
-        for (uint32_t py = 0; py < 2; ++py) {
-          for (uint32_t px = 0; px < 2; ++px) {
-            memory::FilterTensor filter{desc};
-            for (uint32_t r = 0; r < 2; ++r) {
-              for (uint32_t s = 0; s < 2; ++s) {
-                const auto [r0, r1] = SUBPIXEL_TAPS[py][r];
-                const auto [s0, s1] = SUBPIXEL_TAPS[px][s];
-                for (uint32_t c = 0; c < desc.shape.c; ++c) {
-                  for (uint32_t k = 0; k < desc.shape.k; ++k) {
-                    float w = 0;
-                    for (uint32_t wr = r0; wr < r1; ++wr) {
-                      for (uint32_t ws = s0; ws < s1; ++ws) {
-                        w += static_cast<float>(W->at(ws, wr, c, k));
-                      }
-                    }
-                    filter.at(s, r, c, k) = w;
-                  }
-                }
-              }
-            }
-            raw.insert(raw.end(), filter.span().begin(), filter.span().end());
-          }
-        }
-        return raw;
+        return std::vector<std::byte>(filter.span().begin(),
+                                      filter.span().end());
       });
 
   memory::FilterDescriptor B_filterDesc{
@@ -1460,13 +1450,13 @@ void ConcatConvCMShader::implement(
   TensorId B_filterTensor = impl.createParameter(
       B_filterDesc.byteSize(), TensorDataType::Float16,
       TensorStorage::StorageBuffer, TensorFormat::Optimal,
-      [W = conv->W, desc = B_filterDesc, A_C]() -> std::vector<std::byte> {
+      [W = conv->W, desc = B_filterDesc, B_c0]() -> std::vector<std::byte> {
         memory::FilterTensor filter{desc};
         for (uint32_t r = 0; r < desc.shape.r; ++r) {
           for (uint32_t s = 0; s < desc.shape.s; ++s) {
             for (uint32_t c = 0; c < desc.shape.c; ++c) {
               for (uint32_t k = 0; k < desc.shape.k; ++k) {
-                filter.at(s, r, c, k) = W->at(s, r, c + A_C, k);
+                filter.at(s, r, c, k) = W->at(s, r, c + B_c0, k);
               }
             }
           }
@@ -1567,7 +1557,7 @@ void ConcatConvCMShader::implement(
     dispatch.setSharedMemory(sh_size);
   }
 
-  const uint32_t A_RSC = A_subpixel ? 2 * 2 * A_C : R * S * A_C;
+  const uint32_t A_RSC = A_filterDesc.shape.elemCount() / K;
   dispatch.setFlops(symGraph.mul(symGraph.mul(out.width, out.height),
                                  2 * (A_RSC + R * S * B_C) * K));
 

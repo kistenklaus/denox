@@ -62,6 +62,11 @@ public:
   bool supported() const { return !m_configs.empty(); }
 
 private:
+  bool subpixel(
+      unsigned int pattern,
+      const memory::ConstGraph<TensorInstance, ComputeOp> &opGraph,
+      const algorithm::ConstGraphMatch<TensorInstance, ComputeOp> &match) const;
+
   struct Handles {
     Pattern::NP in;
     memory::optional<Pattern::EP> upsample;

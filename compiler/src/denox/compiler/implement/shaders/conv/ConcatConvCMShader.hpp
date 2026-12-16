@@ -63,6 +63,7 @@ public:
 
 private:
   bool upsamplesA(unsigned int pattern) const;
+  bool upsamplesB(unsigned int pattern) const;
 
   struct Handles {
     Pattern::NP a;
