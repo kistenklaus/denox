@@ -62,6 +62,8 @@ public:
   memory::string name() const final override;
 
 private:
+  bool upsamplesA(unsigned int pattern) const;
+
   struct Handles {
     Pattern::NP a;
     Pattern::NP b;
