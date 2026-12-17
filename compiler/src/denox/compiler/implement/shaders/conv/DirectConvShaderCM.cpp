@@ -4,6 +4,7 @@
 #include "denox/common/PoolFunction.hpp"
 #include "denox/common/TensorFormat.hpp"
 #include "denox/compiler/Options.hpp"
+#include "denox/compiler/implement/shaders/conv/SubpixelConv.hpp"
 #include "denox/diag/invalid_state.hpp"
 #include "denox/io/fs/File.hpp"
 #include "denox/memory/container/optional.hpp"
@@ -606,6 +607,18 @@ DirectConvShaderCM::DirectConvShaderCM(spirv::GlslCompiler *compiler,
                                          std::move(in), std::move(out));
   }
 }
+bool DirectConvShaderCM::subpixel(
+    unsigned int pattern,
+    const memory::ConstGraph<TensorInstance, ComputeOp> &opGraph,
+    const algorithm::ConstGraphMatch<TensorInstance, ComputeOp> &match) const {
+  const auto &patternHandles = m_patternHandles[pattern];
+  if (!patternHandles.upsample.has_value()) {
+    return false;
+  }
+  const auto &conv = opGraph.get(match[patternHandles.conv]).conv();
+  return conv->stride.x == 1 && conv->stride.y == 1;
+}
+
 std::size_t DirectConvShaderCM::parameterMemorySize(
     const memory::ConstGraph<TensorInstance, ComputeOp> &graph,
     unsigned int pattern,
@@ -616,6 +629,10 @@ std::size_t DirectConvShaderCM::parameterMemorySize(
   assert(op.tag() == ComputeOpKind::Conv);
   const auto &conv = op.conv();
   std::size_t elemCount = conv->W->shape().elemCount();
+  if (subpixel(pattern, graph, match)) {
+    elemCount =
+        4 * subpixel::phase_shape(conv->W->shape(), conv->padding).elemCount();
+  }
   if (conv->B != nullptr) {
     elemCount += conv->B->shape();
   }
@@ -671,7 +688,10 @@ memory::vector<unsigned int> DirectConvShaderCM::acceptMatch(
     // safe policies that almost never prune best configurations.
 
     // GEMM loop iterations
-    const uint32_t RSC = R * S * C;
+    const uint32_t RSC =
+        subpixel(pattern, opGraph, match)
+            ? subpixel::phase_shape({S, R, C, K}, conv->padding).elemCount() / K
+            : R * S * C;
     const uint32_t ktile = config.cm_k * config.sg_k;
     const uint32_t KK = (RSC + ktile - 1) / ktile;
 
@@ -780,6 +800,7 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     uint32_t scalingFactor, memory::uvec2 kernelSize, memory::uvec2 padding,
     memory::uvec2 stride, bool bias, bool maxpool220, bool subgroupControl,
     const DirectConvConfigCM &config,
+    const memory::optional<memory::FilterShape> &subpixelShape,
     //
     memory::FilterLayout *out_filterLayout,
     memory::BiasLayout *out_biasLayout) {
@@ -887,6 +908,16 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     shader.define("NASYNC_READ");
   }
   *out_filterLayout = filterLayout;
+
+  if (subpixelShape) {
+    const memory::FilterDescriptor phaseDesc{*subpixelShape, filterLayout,
+                                             memory::Dtype::F16};
+    const std::size_t fstypeSize = filterLayout.isVectorized() ? 16 : 2;
+    shader.define("SUBPIXEL");
+    shader.define("SUBPIXEL_TAPS_X", subpixelShape->s);
+    shader.define("SUBPIXEL_TAPS_Y", subpixelShape->r);
+    shader.define("FILTER_PHASE_SIZE", phaseDesc.byteSize() / fstypeSize);
+  }
   // if (in.channels >= 128 || out.channels >= 128) {
   // } else {
   //   shader.define("NASYNC_READ");
@@ -1004,14 +1035,19 @@ void DirectConvShaderCM::implement(
     assert((config.sg_m * config.wg_m) % 2 == 0);
   }
 
+  memory::optional<memory::FilterShape> subpixelShape;
+  if (subpixel(pattern, opGraph, match)) {
+    subpixelShape = subpixel::phase_shape(conv->W->shape(), conv->padding);
+  }
+
   memory::FilterLayout filterLayout = memory::FilterLayout::KCRS;
   memory::BiasLayout biasLayout = memory::BiasLayout::C;
   auto shader = direct_conv_cm_compile(
       m_compiler, m_srcPath, config.subgroupSize, C, K, in.format, out.format,
       activationFunction, scalingFactor,
       memory::uvec2(conv->W->shape().r, conv->W->shape().s), conv->padding,
-      conv->stride, conv->B != nullptr, maxpool220, m_subgroupControl,
-      config, //
+      conv->stride, conv->B != nullptr, maxpool220, m_subgroupControl, config,
+      subpixelShape, //
       &filterLayout, &biasLayout);
 
   std::uint32_t ctile = config.cm_n * config.sg_n * config.wg_n;
@@ -1021,16 +1057,37 @@ void DirectConvShaderCM::implement(
   Sym workgroupCountX = symGraph.cdiv(out.channels, ctile, false, false);
   Sym workgroupCountY = symGraph.cdiv(outW, xtile, false, false);
   Sym workgroupCountZ = symGraph.cdiv(outH, ytile, false, false);
+  if (subpixelShape) {
+    // one workgroup per output phase and tile of that phase
+    workgroupCountY =
+        symGraph.mul(symGraph.cdiv(symGraph.cdiv(outW, 2, false, false), xtile,
+                                   false, false),
+                     2);
+    workgroupCountZ =
+        symGraph.mul(symGraph.cdiv(symGraph.cdiv(outH, 2, false, false), ytile,
+                                   false, false),
+                     2);
+  }
 
   auto dispatch = impl.registerDispatch(std::move(shader), workgroupCountX,
                                         workgroupCountY, workgroupCountZ);
   dispatch.setFixedSubgroupSize(config.subgroupSize);
 
+  const memory::FilterShape filterShape =
+      subpixelShape ? *subpixelShape : conv->W->shape();
+  const std::size_t filterSize = (subpixelShape ? 4 : 1) *
+                                 filterLayout.size(filterShape) *
+                                 memory::Dtype::F16.size();
   TensorId weightTensorId = impl.createParameter(
-      filterLayout.size(conv->W->shape()) * memory::Dtype::F16.size(),
-      TensorDataType::Float16, TensorStorage::StorageBuffer,
+      filterSize, TensorDataType::Float16, TensorStorage::StorageBuffer,
       TensorFormat::Optimal,
-      [W = conv->W, filterLayout]() -> std::vector<std::byte> {
+      [W = conv->W, filterLayout, subpixelShape,
+       padding = conv->padding]() -> std::vector<std::byte> {
+        if (subpixelShape) {
+          return subpixel::pack(
+              *W, padding, {*subpixelShape, filterLayout, memory::Dtype::F16},
+              0);
+        }
         memory::FilterTensor filter{
             {W->shape(), filterLayout, memory::Dtype::F16}, W->const_view()};
         std::vector<std::byte> raw(filter.span().begin(), filter.span().end());
@@ -1069,7 +1126,7 @@ void DirectConvShaderCM::implement(
   Sym inreads =
       symGraph.mul(symGraph.mul(in.width, in.height), C * size_of(in.type));
 
-  size_t wreads = conv->W->byteSize() + (conv->B ? conv->B->byteSize() : 0ull);
+  size_t wreads = filterSize + (conv->B ? conv->B->byteSize() : 0ull);
 
   Sym reads = symGraph.add(wreads, inreads);
 
@@ -1080,8 +1137,7 @@ void DirectConvShaderCM::implement(
   dispatch.setMemoryWrites(writes);
 
   Sym flops =
-      symGraph.mul(symGraph.mul(outW, outH),
-                   2ull * C * K * conv->W->shape().r * conv->W->shape().s);
+      symGraph.mul(symGraph.mul(outW, outH), 2ull * filterShape.elemCount());
   dispatch.setFlops(flops);
 
   if (scalingFactor == 1) {

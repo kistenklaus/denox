@@ -83,7 +83,16 @@ const uint WG_TILE_X = SG_TILE_X;
 const uint WG_TILE_Y = SG_TILE_Y * WG_M;
 const uint WG_TILE_N = CM_N * SG_N * WG_N;
 
-const uint RSC = KERNEL_X * KERNEL_Y * IN_CH;
+#ifdef SUBPIXEL
+// conv of a nearest 2x upsample = one conv per output phase on the low-res input
+const uint TAPS_X = SUBPIXEL_TAPS_X;
+const uint TAPS_Y = SUBPIXEL_TAPS_Y;
+#else
+const uint TAPS_X = KERNEL_X;
+const uint TAPS_Y = KERNEL_Y;
+#endif
+
+const uint RSC = TAPS_X * TAPS_Y * IN_CH;
 
 const uint PREFETCH_A_QQ = ((CM_M * CM_K / (VSTYPE_SIZE / ATYPE_SIZE)) * SG_K * SG_M); // 16byte accesses per WG_N subgroups.
 const uint PREFETCH_A_SQQ = PREFETCH_A_QQ / WG_N; // 16byte accesses per subgroup
@@ -119,8 +128,30 @@ void main() {
   const uvec3 wgi = gl_WorkGroupID.xyz;
   const uint sgi = gl_SubgroupID;
 
-  // workgroup input tile (x,y) offset.
+  // tile space: output pixel = tile pixel * OUT_STEP + phase
+  #ifdef SUBPIXEL
+  const uint OUT_STEP = 2;
+  const uvec2 phase = uvec2(wgi.y, wgi.z) & 1u;
+  const uvec2 wgxy = uvec2((wgi.y >> 1) * WG_TILE_X, (wgi.z >> 1) * WG_TILE_Y);
+  const uint TILE_W = (pc.OUT_W + 1 - phase.x) / 2;
+  const uint TILE_H = (pc.OUT_H + 1 - phase.y) / 2;
+  const uint IN_W = pc.IN_W / 2;
+  const uint IN_H = pc.IN_H / 2;
+  const uint IN_SCALE = 1;
+  const uvec2 padding = (uvec2(PADDING_X, PADDING_Y) + 1u - phase) / 2u;
+  const uint filter_offset = (phase.y * 2 + phase.x) * FILTER_PHASE_SIZE;
+  #else
+  const uint OUT_STEP = 1;
+  const uvec2 phase = uvec2(0);
   const uvec2 wgxy = uvec2(wgi.y * WG_TILE_X, wgi.z * WG_TILE_Y);
+  const uint TILE_W = pc.OUT_W;
+  const uint TILE_H = pc.OUT_H;
+  const uint IN_W = pc.IN_W;
+  const uint IN_H = pc.IN_H;
+  const uint IN_SCALE = SCALING_FACTOR;
+  const uvec2 padding = uvec2(PADDING_X, PADDING_Y);
+  const uint filter_offset = 0;
+  #endif
   const uint wgni = WG_TILE_N * wgi.x;
 
   const uint sgmi = (sgi / WG_N);
@@ -200,7 +231,7 @@ void main() {
 
   uint kk = 0;
   // TODO: Check me!
-  uint KK = ((KERNEL_X * KERNEL_Y * IN_CH) + (CM_K * SG_K) - 1) / (CM_K * SG_K);
+  uint KK = (RSC + (CM_K * SG_K) - 1) / (CM_K * SG_K);
 
   vstype prefetch_A[PREFETCH_A_IQQ];
   vstype prefetch_B[PREFETCH_B_IQQ];
@@ -310,7 +341,7 @@ void main() {
     // But because we can generally assume that HWC will most likely not be used with large IN_CH,
     // we ignore register pressure and instead only focus on performance here.
 
-    #if SCALING_FACTOR==1
+    #if SCALING_FACTOR == 1 || defined(SUBPIXEL)
     const uint k = subgroupBroadcastFirst(CM_K * SG_K * kk);
     for (uint q = 0; q < PREFETCH_A_IQQ; ++q) {
       uvec4 v = uvec4(0);
@@ -330,19 +361,19 @@ void main() {
         const uint zrs = zk / IN_CH;
         const uint zc = zk % IN_CH; // <- uniform across 16byte access.
 
-        const uint zr = zrs / KERNEL_X;
-        const uint zs = zrs % KERNEL_X;
+        const uint zr = zrs / TAPS_X;
+        const uint zs = zrs % TAPS_X;
 
         // NOTE: We abuse uint underflow here, as because we use zero padding anyway and
         // we only have to detect if we are out of bound not where we went out of bound.
-        const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - PADDING_Y; // y-pixel position <- uniform across 16byte access.
+        const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - padding.y; // y-pixel position <- uniform across 16byte access.
 
-        const uint zx = (wgxy.x + zm8 * 8) * STRIDE_X + zs - PADDING_X; // x-pixel position <- non-uniform across 16byte access.
+        const uint zx = (wgxy.x + zm8 * 8) * STRIDE_X + zs - padding.x; // x-pixel position <- non-uniform across 16byte access.
 
-        if (zy < pc.IN_H && zk < KERNEL_X * KERNEL_Y * IN_CH) {
+        if (zy < IN_H && zk < RSC) {
           // NOTE: Because we abuse uint underflow we additionally have to check zx < pc.IN_W.
-          const uint o = zy * (pc.IN_W * IN_CH) + zx * IN_CH + zc;
-          if ((zx < pc.IN_W && zx + 7 * STRIDE_X < pc.IN_W)) {
+          const uint o = zy * (IN_W * IN_CH) + zx * IN_CH + zc;
+          if ((zx < IN_W && zx + 7 * STRIDE_X < IN_W)) {
             // NOTE: Fastpath no branching required.
             uint16_t a = input_tensor_blob[o + 0 * STRIDE_X * IN_CH];
             uint16_t b = input_tensor_blob[o + 1 * STRIDE_X * IN_CH];
@@ -358,17 +389,17 @@ void main() {
             uint gh = packUint2x16(u16vec2(g, h));
             v = uvec4(ab, cd, ef, gh);
           } else {
-            uint16_t a = (zx + 0 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 0 * STRIDE_X * IN_CH] : uint16_t(0);
-            uint16_t b = (zx + 1 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 1 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t a = (zx + 0 * STRIDE_X) < IN_W ? input_tensor_blob[o + 0 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t b = (zx + 1 * STRIDE_X) < IN_W ? input_tensor_blob[o + 1 * STRIDE_X * IN_CH] : uint16_t(0);
             uint ab = packUint2x16(u16vec2(a, b));
-            uint16_t c = (zx + 2 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 2 * STRIDE_X * IN_CH] : uint16_t(0);
-            uint16_t d = (zx + 3 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 3 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t c = (zx + 2 * STRIDE_X) < IN_W ? input_tensor_blob[o + 2 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t d = (zx + 3 * STRIDE_X) < IN_W ? input_tensor_blob[o + 3 * STRIDE_X * IN_CH] : uint16_t(0);
             uint cd = packUint2x16(u16vec2(c, d));
-            uint16_t e = (zx + 4 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 4 * STRIDE_X * IN_CH] : uint16_t(0);
-            uint16_t f = (zx + 5 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 5 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t e = (zx + 4 * STRIDE_X) < IN_W ? input_tensor_blob[o + 4 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t f = (zx + 5 * STRIDE_X) < IN_W ? input_tensor_blob[o + 5 * STRIDE_X * IN_CH] : uint16_t(0);
             uint ef = packUint2x16(u16vec2(e, f));
-            uint16_t g = (zx + 6 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 6 * STRIDE_X * IN_CH] : uint16_t(0);
-            uint16_t h = (zx + 7 * STRIDE_X) < pc.IN_W ? input_tensor_blob[o + 7 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t g = (zx + 6 * STRIDE_X) < IN_W ? input_tensor_blob[o + 6 * STRIDE_X * IN_CH] : uint16_t(0);
+            uint16_t h = (zx + 7 * STRIDE_X) < IN_W ? input_tensor_blob[o + 7 * STRIDE_X * IN_CH] : uint16_t(0);
             uint gh = packUint2x16(u16vec2(g, h));
             v = uvec4(ab, cd, ef, gh);
           }
@@ -378,8 +409,8 @@ void main() {
     }
     #else
     const uint k = subgroupBroadcastFirst(CM_K * SG_K * kk);
-    const uint sW = pc.IN_W / SCALING_FACTOR;
-    const uint sH = pc.IN_H / SCALING_FACTOR;
+    const uint sW = IN_W / IN_SCALE;
+    const uint sH = IN_H / IN_SCALE;
     for (uint q = 0; q < PREFETCH_A_IQQ; ++q) {
       uvec4 v = uvec4(0);
       const uint liq8 = SG_SIZE * q + gl_SubgroupInvocationID;
@@ -398,32 +429,32 @@ void main() {
         const uint zrs = zk / IN_CH;
         const uint zc = zk % IN_CH; // <- uniform across 16byte access.
 
-        const uint zr = zrs / KERNEL_X;
-        const uint zs = zrs % KERNEL_X;
+        const uint zr = zrs / TAPS_X;
+        const uint zs = zrs % TAPS_X;
 
         // NOTE: We abuse uint underflow here, as because we use zero padding anyway and
         // we only have to detect if we are out of bound not where we went out of bound.
-        const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - PADDING_Y; // y-pixel position <- uniform across 16byte access.
+        const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - padding.y; // y-pixel position <- uniform across 16byte access.
 
-        const uint zx = (wgxy.x + zm8 * 8) * STRIDE_X + zs - PADDING_X; // x-pixel position <- non-uniform across 16byte access.
+        const uint zx = (wgxy.x + zm8 * 8) * STRIDE_X + zs - padding.x; // x-pixel position <- non-uniform across 16byte access.
 
-        if (zy < pc.IN_H && zk < KERNEL_X * KERNEL_Y * IN_CH) {
-          const uint sy = zy / SCALING_FACTOR;
+        if (zy < IN_H && zk < RSC) {
+          const uint sy = zy / IN_SCALE;
           // optional extra safety if pc dims aren’t guaranteed multiples:
           if (sy < sH) {
 
             // fastpath condition: all 8 output x in-bounds
-            if (zx < pc.IN_W && (zx + 7 * STRIDE_X) < pc.IN_W) {
+            if (zx < IN_W && (zx + 7 * STRIDE_X) < IN_W) {
               const uint row = sy * (sW * IN_CH);
 
-              uint16_t a = input_tensor_blob[row + ((zx + 0 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t b = input_tensor_blob[row + ((zx + 1 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t c = input_tensor_blob[row + ((zx + 2 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t d = input_tensor_blob[row + ((zx + 3 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t e = input_tensor_blob[row + ((zx + 4 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t f = input_tensor_blob[row + ((zx + 5 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t g = input_tensor_blob[row + ((zx + 6 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
-              uint16_t h = input_tensor_blob[row + ((zx + 7 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc];
+              uint16_t a = input_tensor_blob[row + ((zx + 0 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t b = input_tensor_blob[row + ((zx + 1 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t c = input_tensor_blob[row + ((zx + 2 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t d = input_tensor_blob[row + ((zx + 3 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t e = input_tensor_blob[row + ((zx + 4 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t f = input_tensor_blob[row + ((zx + 5 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t g = input_tensor_blob[row + ((zx + 6 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
+              uint16_t h = input_tensor_blob[row + ((zx + 7 * STRIDE_X) / IN_SCALE) * IN_CH + zc];
 
               v = uvec4(
                   packUint2x16(u16vec2(a, b)),
@@ -435,14 +466,14 @@ void main() {
               // slowpath: per-lane output x bounds + per-lane source x bounds
               const uint row = sy * (sW * IN_CH);
 
-              uint16_t a = ((zx + 0 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 0 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t b = ((zx + 1 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 1 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t c = ((zx + 2 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 2 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t d = ((zx + 3 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 3 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t e = ((zx + 4 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 4 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t f = ((zx + 5 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 5 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t g = ((zx + 6 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 6 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
-              uint16_t h = ((zx + 7 * STRIDE_X) < pc.IN_W) ? input_tensor_blob[row + ((zx + 7 * STRIDE_X) / SCALING_FACTOR) * IN_CH + zc] : uint16_t(0);
+              uint16_t a = ((zx + 0 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 0 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t b = ((zx + 1 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 1 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t c = ((zx + 2 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 2 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t d = ((zx + 3 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 3 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t e = ((zx + 4 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 4 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t f = ((zx + 5 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 5 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t g = ((zx + 6 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 6 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
+              uint16_t h = ((zx + 7 * STRIDE_X) < IN_W) ? input_tensor_blob[row + ((zx + 7 * STRIDE_X) / IN_SCALE) * IN_CH + zc] : uint16_t(0);
 
               v = uvec4(
                   packUint2x16(u16vec2(a, b)),
@@ -535,15 +566,15 @@ void main() {
           const uint zrs = zk8 / IN_CH8;
           const uint zc8 = zk8 % IN_CH8; // <- uniform across 16byte access.
 
-          const uint zr = zrs / KERNEL_X;
-          const uint zs = zrs % KERNEL_X;
+          const uint zr = zrs / TAPS_X;
+          const uint zs = zrs % TAPS_X;
 
-          const uint zx = (wgxy.x + zm) * STRIDE_X + zs - PADDING_X;
-          const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - PADDING_Y; // y-pixel position <- uniform across 16byte access.
+          const uint zx = (wgxy.x + zm) * STRIDE_X + zs - padding.x;
+          const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - padding.y; // y-pixel position <- uniform across 16byte access.
 
-          if (zx < pc.IN_W && zy < pc.IN_H && zc8 < IN_CH8) {
-            const uint o = (zy / SCALING_FACTOR) * ((pc.IN_W / SCALING_FACTOR) * IN_CH8)
-                + (zx / SCALING_FACTOR) * IN_CH8
+          if (zx < IN_W && zy < IN_H && zc8 < IN_CH8) {
+            const uint o = (zy / IN_SCALE) * ((IN_W / IN_SCALE) * IN_CH8)
+                + (zx / IN_SCALE) * IN_CH8
                 + zc8;
             v = input_tensor_blob[o];
           }
@@ -639,14 +670,14 @@ void main() {
         const uint zrs = zk8 / IN_CH8;
         const uint zc8 = zk8 % IN_CH8; // <- uniform across 16byte access.
 
-        const uint zr = zrs / KERNEL_X;
-        const uint zs = zrs % KERNEL_X;
+        const uint zr = zrs / TAPS_X;
+        const uint zs = zrs % TAPS_X;
 
-        const uint zx = (wgxy.x + zm) * STRIDE_X + zs - PADDING_X;
-        const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - PADDING_Y; // y-pixel position <- uniform across 16byte access.
+        const uint zx = (wgxy.x + zm) * STRIDE_X + zs - padding.x;
+        const uint zy = (wgxy.y + sgmi * SG_M + sgm) * STRIDE_Y + zr - padding.y; // y-pixel position <- uniform across 16byte access.
 
-        if (zx < pc.IN_W && zy < pc.IN_H && zc8 < IN_CH8) {
-          const uint o = zc8 * ((pc.IN_W / SCALING_FACTOR) * (pc.IN_H / SCALING_FACTOR)) + (zy / SCALING_FACTOR) * (pc.IN_W / SCALING_FACTOR) + (zx / SCALING_FACTOR);
+        if (zx < IN_W && zy < IN_H && zc8 < IN_CH8) {
+          const uint o = zc8 * ((IN_W / IN_SCALE) * (IN_H / IN_SCALE)) + (zy / IN_SCALE) * (IN_W / IN_SCALE) + (zx / IN_SCALE);
           v = input_tensor_blob[o];
         }
       }
@@ -786,7 +817,7 @@ void main() {
         // KRSCK(CM_N)
         // => sgn = RSC
         const uint o = ((wgni) / CM_N + sgn + sgni * SG_N) * (RSC * CM_N8) + zk * CM_N8 + zn8;
-        v = filter_blob[o];
+        v = filter_blob[filter_offset + o];
       }
     }
     prefetch_B[q] = v;
@@ -857,7 +888,7 @@ void main() {
         // RSCKC(CM_K)
         // => sgk <- (RSC)
         const uint o = (kk * SG_K + sgk) * (OUT_CH * CM_K8) + zn * CM_K8 + zk8;
-        v = filter_blob[o];
+        v = filter_blob[filter_offset + o];
       }
     }
     prefetch_B[q] = v;
@@ -920,30 +951,30 @@ void main() {
         const uint o = zk * OUT_CH + zn;
         if (zk + 8 < RSC) {
           // NOTE: fastpath no branching bound check required.
-          const uint16_t a = filter_blob[o + 0 * OUT_CH];
-          const uint16_t b = filter_blob[o + 1 * OUT_CH];
+          const uint16_t a = filter_blob[filter_offset + o + 0 * OUT_CH];
+          const uint16_t b = filter_blob[filter_offset + o + 1 * OUT_CH];
           v.x = packUint2x16(u16vec2(a, b));
-          const uint16_t c = filter_blob[o + 2 * OUT_CH];
-          const uint16_t d = filter_blob[o + 3 * OUT_CH];
+          const uint16_t c = filter_blob[filter_offset + o + 2 * OUT_CH];
+          const uint16_t d = filter_blob[filter_offset + o + 3 * OUT_CH];
           v.y = packUint2x16(u16vec2(c, d));
-          const uint16_t e = filter_blob[o + 4 * OUT_CH];
-          const uint16_t f = filter_blob[o + 5 * OUT_CH];
+          const uint16_t e = filter_blob[filter_offset + o + 4 * OUT_CH];
+          const uint16_t f = filter_blob[filter_offset + o + 5 * OUT_CH];
           v.z = packUint2x16(u16vec2(e, f));
-          const uint16_t g = filter_blob[o + 6 * OUT_CH];
-          const uint16_t h = filter_blob[o + 7 * OUT_CH];
+          const uint16_t g = filter_blob[filter_offset + o + 6 * OUT_CH];
+          const uint16_t h = filter_blob[filter_offset + o + 7 * OUT_CH];
           v.w = packUint2x16(u16vec2(g, h));
         } else {
-          const uint16_t a = ((zk + 0) < RSC) ? filter_blob[o + 0 * OUT_CH] : uint16_t(0);
-          const uint16_t b = ((zk + 1) < RSC) ? filter_blob[o + 1 * OUT_CH] : uint16_t(0);
+          const uint16_t a = ((zk + 0) < RSC) ? filter_blob[filter_offset + o + 0 * OUT_CH] : uint16_t(0);
+          const uint16_t b = ((zk + 1) < RSC) ? filter_blob[filter_offset + o + 1 * OUT_CH] : uint16_t(0);
           v.x = packUint2x16(u16vec2(a, b));
-          const uint16_t c = ((zk + 2) < RSC) ? filter_blob[o + 2 * OUT_CH] : uint16_t(0);
-          const uint16_t d = ((zk + 3) < RSC) ? filter_blob[o + 3 * OUT_CH] : uint16_t(0);
+          const uint16_t c = ((zk + 2) < RSC) ? filter_blob[filter_offset + o + 2 * OUT_CH] : uint16_t(0);
+          const uint16_t d = ((zk + 3) < RSC) ? filter_blob[filter_offset + o + 3 * OUT_CH] : uint16_t(0);
           v.y = packUint2x16(u16vec2(c, d));
-          const uint16_t e = ((zk + 4) < RSC) ? filter_blob[o + 4 * OUT_CH] : uint16_t(0);
-          const uint16_t f = ((zk + 5) < RSC) ? filter_blob[o + 5 * OUT_CH] : uint16_t(0);
+          const uint16_t e = ((zk + 4) < RSC) ? filter_blob[filter_offset + o + 4 * OUT_CH] : uint16_t(0);
+          const uint16_t f = ((zk + 5) < RSC) ? filter_blob[filter_offset + o + 5 * OUT_CH] : uint16_t(0);
           v.z = packUint2x16(u16vec2(e, f));
-          const uint16_t g = ((zk + 6) < RSC) ? filter_blob[o + 6 * OUT_CH] : uint16_t(0);
-          const uint16_t h = ((zk + 7) < RSC) ? filter_blob[o + 7 * OUT_CH] : uint16_t(0);
+          const uint16_t g = ((zk + 6) < RSC) ? filter_blob[filter_offset + o + 6 * OUT_CH] : uint16_t(0);
+          const uint16_t h = ((zk + 7) < RSC) ? filter_blob[filter_offset + o + 7 * OUT_CH] : uint16_t(0);
           v.w = packUint2x16(u16vec2(g, h));
         }
       }
@@ -1286,10 +1317,10 @@ void main() {
     for (uint sgm = 0; sgm < SG_M; ++sgm) {
       const uint o = SH_OUT_OFFSET + sgi * SH_OUT_SG_SIZE8 + sgm * (SG_N * CM_M * CM_N / (VSTYPE_SIZE / ATYPE_SIZE));
       const uint y = wgxy.y + sgmi * SG_M + sgm;
-      if (y >= pc.OUT_H) {
+      if (y >= TILE_H) {
         break;
       }
-      const uint gy = y * pc.OUT_W * OUT_CH;
+      const uint gy = (y * OUT_STEP + phase.y) * pc.OUT_W * OUT_CH;
       for (uint sgij = gl_SubgroupInvocationID; sgij < (CM_M8 * CM_N * SG_N); sgij += SG_SIZE) {
         const uint sgn = sgij / CM_M8;
         const uint zn = wgni + sgni * (CM_N * SG_N) + sgn;
@@ -1297,45 +1328,45 @@ void main() {
         const uint zx = wgxy.x + zm; // row of the sum matrix corresponds to a row in the output pixel tile.
 
         if (int(zn) < OUT_CH) {
-          uint go = gy + zx * OUT_CH + zn;
+          uint go = gy + (zx * OUT_STEP + phase.x) * OUT_CH + zn;
           uvec4 v = sh_buf[o + sgij];
           u16vec2 vx = unpackUint2x16(v.x);
           u16vec2 vy = unpackUint2x16(v.y);
           u16vec2 vz = unpackUint2x16(v.z);
           u16vec2 vw = unpackUint2x16(v.w);
-          if (int(zx + 8) <= pc.OUT_W) {
+          if (int(zx + 8) <= TILE_W) {
             output_tensor_blob[go] = vx.x;
-            output_tensor_blob[go + OUT_CH] = vx.y;
-            output_tensor_blob[go + 2 * OUT_CH] = vy.x;
-            output_tensor_blob[go + 3 * OUT_CH] = vy.y;
-            output_tensor_blob[go + 4 * OUT_CH] = vz.x;
-            output_tensor_blob[go + 5 * OUT_CH] = vz.y;
-            output_tensor_blob[go + 6 * OUT_CH] = vw.x;
-            output_tensor_blob[go + 7 * OUT_CH] = vw.y;
+            output_tensor_blob[go + OUT_STEP * OUT_CH] = vx.y;
+            output_tensor_blob[go + 2 * OUT_STEP * OUT_CH] = vy.x;
+            output_tensor_blob[go + 3 * OUT_STEP * OUT_CH] = vy.y;
+            output_tensor_blob[go + 4 * OUT_STEP * OUT_CH] = vz.x;
+            output_tensor_blob[go + 5 * OUT_STEP * OUT_CH] = vz.y;
+            output_tensor_blob[go + 6 * OUT_STEP * OUT_CH] = vw.x;
+            output_tensor_blob[go + 7 * OUT_STEP * OUT_CH] = vw.y;
           } else {
-            if (zx < pc.OUT_W) {
+            if (zx < TILE_W) {
               output_tensor_blob[go] = vx.x;
             }
-            if ((zx + 1) < pc.OUT_W) {
-              output_tensor_blob[go + OUT_CH] = vx.y;
+            if ((zx + 1) < TILE_W) {
+              output_tensor_blob[go + OUT_STEP * OUT_CH] = vx.y;
             }
-            if ((zx + 2) < pc.OUT_W) {
-              output_tensor_blob[go + 2 * OUT_CH] = vy.x;
+            if ((zx + 2) < TILE_W) {
+              output_tensor_blob[go + 2 * OUT_STEP * OUT_CH] = vy.x;
             }
-            if ((zx + 3) < pc.OUT_W) {
-              output_tensor_blob[go + 3 * OUT_CH] = vy.y;
+            if ((zx + 3) < TILE_W) {
+              output_tensor_blob[go + 3 * OUT_STEP * OUT_CH] = vy.y;
             }
-            if ((zx + 4) < pc.OUT_W) {
-              output_tensor_blob[go + 4 * OUT_CH] = vz.x;
+            if ((zx + 4) < TILE_W) {
+              output_tensor_blob[go + 4 * OUT_STEP * OUT_CH] = vz.x;
             }
-            if ((zx + 5) < pc.OUT_W) {
-              output_tensor_blob[go + 5 * OUT_CH] = vz.y;
+            if ((zx + 5) < TILE_W) {
+              output_tensor_blob[go + 5 * OUT_STEP * OUT_CH] = vz.y;
             }
-            if ((zx + 6) < pc.OUT_W) {
-              output_tensor_blob[go + 6 * OUT_CH] = vw.x;
+            if ((zx + 6) < TILE_W) {
+              output_tensor_blob[go + 6 * OUT_STEP * OUT_CH] = vw.x;
             }
-            if ((zx + 7) < pc.OUT_W) {
-              output_tensor_blob[go + 7 * OUT_CH] = vw.y;
+            if ((zx + 7) < TILE_W) {
+              output_tensor_blob[go + 7 * OUT_STEP * OUT_CH] = vw.y;
             }
           }
         }
@@ -1524,10 +1555,10 @@ void main() {
     const uint QQ = (CM_N8 * CM_M * SG_N);
     const uint o = SH_OUT_OFFSET + sgi * SH_OUT_SG_SIZE8 + sgm * QQ;
     const uint y = wgxy.y + sgmi * SG_M + sgm;
-    if (y >= pc.OUT_H) {
+    if (y >= TILE_H) {
       continue;
     }
-    const uint gy8 = y * pc.OUT_W * OUT_CH8;
+    const uint gy8 = (y * OUT_STEP + phase.y) * pc.OUT_W * OUT_CH8;
     //
     // Writeback SG_N x (CM_N * CM_M) tile.
     //
@@ -1541,9 +1572,9 @@ void main() {
 
       // const uint32_t mock = 0x63CE63CE;
       // const uint32_t mock = CM_M8;
-      if (zn8 < OUT_CH8 && zx < pc.OUT_W) {
+      if (zn8 < OUT_CH8 && zx < TILE_W) {
         const uvec4 v = sh_buf[o + q];
-        output_tensor_blob[gy8 + zx * OUT_CH8 + zn8] = v;
+        output_tensor_blob[gy8 + (zx * OUT_STEP + phase.x) * OUT_CH8 + zn8] = v;
       }
     }
   }
@@ -1698,9 +1729,9 @@ void main() {
 
       const uint y = wgxy.y + sgmi * SG_M + sgzm;
 
-      if (n8 < OUT_CH8 && y < pc.OUT_H && sgx < pc.OUT_W) {
+      if (n8 < OUT_CH8 && y < TILE_H && sgx < TILE_W) {
         uvec4 v = sh_buf[o + q];
-        output_tensor_blob[n8 * IN_HW + y * pc.OUT_W + sgx] = v;
+        output_tensor_blob[n8 * IN_HW + (y * OUT_STEP + phase.y) * pc.OUT_W + sgx * OUT_STEP + phase.x] = v;
       }
     }
   }

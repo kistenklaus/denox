@@ -4,6 +4,7 @@
 #include "denox/common/TensorDataType.hpp"
 #include "denox/common/TensorFormat.hpp"
 #include "denox/compiler/Options.hpp"
+#include "denox/compiler/implement/shaders/conv/SubpixelConv.hpp"
 #include "denox/diag/invalid_state.hpp"
 #include "denox/io/fs/File.hpp"
 #include "denox/memory/container/uvec2.hpp"
@@ -892,6 +893,16 @@ ConcatConvCMShader::ConcatConvCMShader(spirv::GlslCompiler *compiler,
         std::move(b), std::move(out));
   }
 }
+bool ConcatConvCMShader::upsamplesA(unsigned int pattern) const {
+  return pattern == m_A_upsample_concat_conv_pattern ||
+         pattern == m_A_upsample_concat_conv_activation_pattern;
+}
+
+bool ConcatConvCMShader::upsamplesB(unsigned int pattern) const {
+  return pattern == m_B_upsample_concat_conv_pattern ||
+         pattern == m_B_upsample_concat_conv_activation_pattern;
+}
+
 std::size_t ConcatConvCMShader::parameterMemorySize(
     const memory::ConstGraph<TensorInstance, ComputeOp> &graph,
     unsigned int pattern,
@@ -902,6 +913,18 @@ std::size_t ConcatConvCMShader::parameterMemorySize(
   assert(op.tag() == ComputeOpKind::Conv);
   const auto &conv = op.conv();
   std::size_t elemCount = conv->W->shape().elemCount();
+  if (upsamplesA(pattern) || upsamplesB(pattern)) {
+    const auto &handles = m_patternHandles[pattern];
+    const auto &upsampled =
+        graph.get(match[upsamplesA(pattern) ? handles.a : handles.b]);
+    const memory::FilterShape shape = subpixel::phase_shape(
+        {conv->W->shape().s, conv->W->shape().r,
+         static_cast<unsigned int>(upsampled.channels.constant()),
+         conv->W->shape().k},
+        conv->padding);
+    elemCount += 4 * shape.elemCount() -
+                 conv->W->shape().elemCount() / conv->W->shape().c * shape.c;
+  }
   if (conv->B != nullptr) {
     elemCount += conv->B->shape();
   }
@@ -915,8 +938,12 @@ memory::vector<unsigned int> ConcatConvCMShader::acceptMatch(
     [[maybe_unused]] const algorithm::ConstGraphMatch<TensorInstance, ComputeOp>
         &match) const {
   const auto &patternHandles = m_patternHandles[pattern];
-  [[maybe_unused]] const auto &a = opGraph.get(match[patternHandles.a]);
-  [[maybe_unused]] const auto &b = opGraph.get(match[patternHandles.b]);
+  // the shader's A is the upsampled input
+  const bool swapped = upsamplesB(pattern);
+  [[maybe_unused]] const auto &a =
+      opGraph.get(match[swapped ? patternHandles.b : patternHandles.a]);
+  [[maybe_unused]] const auto &b =
+      opGraph.get(match[swapped ? patternHandles.a : patternHandles.b]);
   [[maybe_unused]] const auto &conv =
       opGraph.get(match[patternHandles.conv]).conv();
   [[maybe_unused]] const auto &out = opGraph.get(match[patternHandles.out]);
@@ -935,7 +962,11 @@ memory::vector<unsigned int> ConcatConvCMShader::acceptMatch(
     static constexpr size_t MAX_KTILE_OVERALLOCATION = 2;
     const auto &config = m_configs[c];
 
-    const uint32_t A_RSC = R * S * A_C;
+    const uint32_t A_RSC =
+        upsamplesA(pattern) || swapped
+            ? subpixel::phase_shape({S, R, A_C, K}, conv->padding).elemCount() /
+                  K
+            : R * S * A_C;
     const uint32_t B_RSC = R * S * B_C;
 
     const uint32_t A_ktile = config.a_cm_k * config.a_sg_k;
@@ -1042,8 +1073,8 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     TensorFormat outputFormat,
     memory::optional<ActivationFunction> activationFunction,
     memory::uvec2 kernelSize, memory::uvec2 padding, memory::uvec2 stride,
-    bool bias, const ConcatConvConfig &config, uint32_t A_scalingFactor,
-    uint32_t B_scalingFactor, bool subgroupControl,
+    bool bias, const ConcatConvConfig &config, bool A_subpixel,
+    bool subgroupControl,
     //
     memory::FilterLayout *out_A_filterLayout,
     memory::FilterLayout *out_B_filterLayout,
@@ -1127,9 +1158,6 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     shader.define("ACTIVATION_NONE");
   }
 
-  shader.define("A_SCALING_FACTOR", A_scalingFactor);
-  shader.define("B_SCALING_FACTOR", B_scalingFactor);
-
   memory::FilterLayout A_filterLayout = memory::FilterLayout::RSCK;
   if ((A_C % config.a_cm_k == 0) &&
       ((config.a_cm_k == 8) || (config.a_cm_k == 16))) {
@@ -1209,6 +1237,17 @@ static spirv::GlslCompilerInstance direct_conv_cm_compile(
     shader.define("B_FILTER_LAYOUT_RSCK");
     shader.define("b_fstype", "uint16_t");
     shader.define("B_FSTYPE_SIZE", 2);
+  }
+
+  if (A_subpixel) {
+    const memory::FilterDescriptor phaseDesc{
+        subpixel::phase_shape({kernelSize.y, kernelSize.x, A_C, K}, padding),
+        A_filterLayout, memory::Dtype::F16};
+    shader.define("A_SUBPIXEL");
+    shader.define("A_TAPS_X", phaseDesc.shape.s);
+    shader.define("A_TAPS_Y", phaseDesc.shape.r);
+    const std::size_t fstypeSize = A_filterLayout.isVectorized() ? 16 : 2;
+    shader.define("A_FILTER_PHASE_SIZE", phaseDesc.byteSize() / fstypeSize);
   }
 
   if (config.a_async) {
@@ -1291,8 +1330,11 @@ void ConcatConvCMShader::implement(
 
   const auto &patternHandles = m_patternHandles[pattern];
   memory::EdgeId convId = match[patternHandles.conv];
-  memory::NodeId aId = match[patternHandles.a];
-  memory::NodeId bId = match[patternHandles.b];
+  // the shader's A is the upsampled input
+  const bool swapped = upsamplesB(pattern);
+  const bool A_subpixel = upsamplesA(pattern) || swapped;
+  memory::NodeId aId = match[swapped ? patternHandles.b : patternHandles.a];
+  memory::NodeId bId = match[swapped ? patternHandles.a : patternHandles.b];
   // memory::NodeId inId = match[patternHandles.in];
   memory::NodeId outId = match[patternHandles.out];
 
@@ -1309,21 +1351,14 @@ void ConcatConvCMShader::implement(
   const ComputeOpConv &conv = op.conv();
 
   uint32_t A_scalingFactor = 1;
-  if (pattern == m_A_upsample_concat_conv_activation_pattern ||
-      pattern == m_A_upsample_concat_conv_pattern) {
-    assert(patternHandles.upsample.has_value());
-    A_scalingFactor =
-        opGraph.get(match[*patternHandles.upsample]).upsample().scalingFactor;
-  }
-
   uint32_t B_scalingFactor = 1;
-  if (pattern == m_B_upsample_concat_conv_activation_pattern ||
-      pattern == m_B_upsample_concat_conv_pattern) {
+  if (A_subpixel) {
     assert(patternHandles.upsample.has_value());
-    B_scalingFactor =
+    const uint32_t factor =
         opGraph.get(match[*patternHandles.upsample]).upsample().scalingFactor;
+    assert(factor == 2);
+    (swapped ? B_scalingFactor : A_scalingFactor) = factor;
   }
-  assert(B_scalingFactor == 1);
 
   memory::optional<ActivationFunction> activationFunction;
   if (patternHandles.relu.has_value()) {
@@ -1350,7 +1385,7 @@ void ConcatConvCMShader::implement(
       activationFunction,                                      //
       memory::uvec2(conv->W->shape().r, conv->W->shape().s),   //
       conv->padding, conv->stride, conv->B != nullptr, config, //
-      A_scalingFactor, B_scalingFactor, m_subgroupControl,     //
+      A_subpixel, m_subgroupControl,                           //
       &A_filterLayout, &B_filterLayout, &biasLayout);
 
   std::uint32_t tileX = config.cm_n * config.sg_n * config.wg_n;
@@ -1360,34 +1395,54 @@ void ConcatConvCMShader::implement(
   Sym workgroupCountX = symGraph.cdiv(out.channels, tileX, false, false);
   Sym workgroupCountY = symGraph.cdiv(out.width, tileY, false, false);
   Sym workgroupCountZ = symGraph.cdiv(out.height, tileZ, false, false);
+  if (A_subpixel) {
+    // one workgroup per output phase and low-res tile
+    workgroupCountY =
+        symGraph.mul(symGraph.cdiv(a.width, tileY, false, false), 2);
+    workgroupCountZ =
+        symGraph.mul(symGraph.cdiv(a.height, tileZ, false, false), 2);
+  }
 
   auto dispatch = impl.registerDispatch(std::move(shader), workgroupCountX,
                                         workgroupCountY, workgroupCountZ);
   dispatch.setFixedSubgroupSize(config.subgroupSize);
 
   assert(A_C + B_C == conv->W->shape().c);
+  // input channel offsets of A and B in W
+  const uint32_t A_c0 = swapped ? B_C : 0;
+  const uint32_t B_c0 = swapped ? 0 : A_C;
 
   memory::FilterDescriptor A_filterDesc{
       {S, R, A_C, K},
       A_filterLayout,
       memory::Dtype::F16,
   };
+  std::size_t A_filterSize = A_filterDesc.byteSize();
+  if (A_subpixel) {
+    A_filterDesc.shape =
+        subpixel::phase_shape(A_filterDesc.shape, conv->padding);
+    A_filterSize = 4 * A_filterDesc.byteSize();
+  }
   TensorId A_filterTensor = impl.createParameter(
-      A_filterDesc.byteSize(), TensorDataType::Float16,
-      TensorStorage::StorageBuffer, TensorFormat::Optimal,
-      [W = conv->W, desc = A_filterDesc]() -> std::vector<std::byte> {
+      A_filterSize, TensorDataType::Float16, TensorStorage::StorageBuffer,
+      TensorFormat::Optimal,
+      [W = conv->W, desc = A_filterDesc, A_subpixel, A_c0,
+       padding = conv->padding]() -> std::vector<std::byte> {
+        if (A_subpixel) {
+          return subpixel::pack(*W, padding, desc, A_c0);
+        }
         memory::FilterTensor filter{desc};
         for (uint32_t r = 0; r < desc.shape.r; ++r) {
           for (uint32_t s = 0; s < desc.shape.s; ++s) {
             for (uint32_t c = 0; c < desc.shape.c; ++c) {
               for (uint32_t k = 0; k < desc.shape.k; ++k) {
-                filter.at(s, r, c, k) = W->at(s, r, c, k);
+                filter.at(s, r, c, k) = W->at(s, r, c + A_c0, k);
               }
             }
           }
         }
-        std::vector<std::byte> raw(filter.span().begin(), filter.span().end());
-        return raw;
+        return std::vector<std::byte>(filter.span().begin(),
+                                      filter.span().end());
       });
 
   memory::FilterDescriptor B_filterDesc{
@@ -1395,13 +1450,13 @@ void ConcatConvCMShader::implement(
   TensorId B_filterTensor = impl.createParameter(
       B_filterDesc.byteSize(), TensorDataType::Float16,
       TensorStorage::StorageBuffer, TensorFormat::Optimal,
-      [W = conv->W, desc = B_filterDesc, A_C]() -> std::vector<std::byte> {
+      [W = conv->W, desc = B_filterDesc, B_c0]() -> std::vector<std::byte> {
         memory::FilterTensor filter{desc};
         for (uint32_t r = 0; r < desc.shape.r; ++r) {
           for (uint32_t s = 0; s < desc.shape.s; ++s) {
             for (uint32_t c = 0; c < desc.shape.c; ++c) {
               for (uint32_t k = 0; k < desc.shape.k; ++k) {
-                filter.at(s, r, c, k) = W->at(s, r, c + A_C, k);
+                filter.at(s, r, c, k) = W->at(s, r, c + B_c0, k);
               }
             }
           }
@@ -1444,7 +1499,8 @@ void ConcatConvCMShader::implement(
                             B_C * size_of(TensorDataType::Float16));
 
   Sym inreads = symGraph.add(areads, breads);
-  size_t wreads = conv->W->byteSize() + (conv->B ? conv->B->byteSize() : 0ull);
+  size_t wreads = A_filterSize + conv->W->byteSize() / (A_C + B_C) * B_C +
+                  (conv->B ? conv->B->byteSize() : 0ull);
 
   Sym reads = symGraph.add(wreads, inreads);
 
@@ -1501,9 +1557,9 @@ void ConcatConvCMShader::implement(
     dispatch.setSharedMemory(sh_size);
   }
 
+  const uint32_t A_RSC = A_filterDesc.shape.elemCount() / K;
   dispatch.setFlops(symGraph.mul(symGraph.mul(out.width, out.height),
-                                 2 * (A_C + B_C) * K * conv->W->shape().r *
-                                     conv->W->shape().s));
+                                 2 * (A_RSC + R * S * B_C) * K));
 
   if (A_scalingFactor != 1) {
     if (activationFunction) {
