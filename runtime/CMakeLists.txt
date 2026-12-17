@@ -31,6 +31,8 @@ add_library(denox_runtime EXCLUDE_FROM_ALL
   ${CMAKE_CURRENT_SOURCE_DIR}/src/denox/runtime/clockctrl/clockctrl.cpp
 )
 
+add_dependencies(denox_runtime denox_runtime_shaders)
+
 target_compile_features(denox_runtime PUBLIC cxx_std_20)
 set_target_properties(denox_runtime PROPERTIES CXX_STANDARD 20)
 set_target_properties(denox_runtime PROPERTIES CXX_STANDARD_REQUIRED ON)

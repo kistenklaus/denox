@@ -4,6 +4,8 @@
 #include <stddef.h>
 
 enum DenoxDtype {
+  DENOX_INVALID_DTYPE,
+  DENOX_DTYPE_AUTO,
   DENOX_DTYPE_F16,
   DENOX_DTYPE_F32,
   DENOX_DTYPE_F64,
@@ -29,76 +31,6 @@ enum DenoxFormat {
 };
 
 typedef struct {
-  // A is MxK
-  // B is KxN
-  // C is MxN
-  // C = A * B + C (multiply accumulate)
-  uint32_t M;
-  uint32_t N;
-  uint32_t K;
-  DenoxDtype atype;
-  DenoxDtype btype;
-  DenoxDtype ctype;
-  DenoxDtype acctype;
-  bool saturatingAccumulation;
-  bool subgroupScope;
-} DenoxCoopmatShape;
-
-typedef struct {
-  uint32_t shapeCount;
-  DenoxCoopmatShape *pShapes;
-} DenoxCoopmatProperties;
-
-typedef struct {
-  bool vmm;
-  bool vmmDeviceScope;
-} DenoxMemoryModelProperties;
-
-typedef struct {
-  uint32_t maxComputeWorkGroupCount[3];
-  uint32_t maxComputeWorkGroupSize[3];
-  uint32_t maxComputeWorkGroupInvocations;
-  uint32_t maxComputeSharedMemory;
-  uint32_t maxPushConstantSize;
-} DenoxResourceLimits;
-
-typedef struct {
-  uint32_t supportedSubgroupSizesCount;
-  uint32_t *pSupportedSubgroupSizes;
-  uint32_t maxComputeWorkgroupSubgroups;
-} DenoxSubgroupControlProperties;
-
-typedef struct {
-  uint32_t subgroupSize;
-  bool supportsBasicOps;
-  bool supportsVoteOps;
-  bool supportsArithmeticOps;
-  bool supportsBallotOps;
-  bool supportsShuffleOps;
-  bool supportsShuffleRelativeOps;
-  DenoxSubgroupControlProperties controlProperties;
-} DenoxSubgroupProperties;
-
-typedef struct {
-  bool storageBuffer8BitAccess;
-  bool storageBuffer16BitAccess;
-  bool float16;
-  bool int8;
-  bool globalInt64Atomic;
-  bool sharedInt64Atomic;
-  bool supportsFloatControl;
-} DenoxTypeSupport;
-
-typedef struct {
-  DenoxApiVersion apiVersion;
-  const char *pName;
-  DenoxResourceLimits *limits;
-  DenoxSubgroupProperties *subgroup;
-  DenoxMemoryModelProperties *memoryModel;
-  DenoxCoopmatProperties *coopmat;
-} DenoxDeviceInfo;
-
-typedef struct {
   bool coopmat;
   bool memcat;
   bool fusion;
@@ -118,64 +50,58 @@ typedef struct {
 } DenoxSymbolSpec;
 
 typedef struct {
-  const char *pName;
-  DenoxFormat format;
-  DenoxDtype dtype;
-  DenoxSymbolSpec *heightSymbol;
+  const char *pName;  // <name>
+  DenoxFormat format; // --format <name>=
+  DenoxDtype dtype;   // --dtype <name>=
+  DenoxSymbolSpec
+      *heightSymbol; // --shape
+                     // <name>=<height-symbol>:<width-symbol>,<channels-symbol>
   DenoxSymbolSpec *widthSymbol;
   DenoxSymbolSpec *channelSymbol;
 } DenoxInterfaceTensorDescriptor;
 
 typedef struct {
-  bool debugInfo;
-  bool nonSemanticDebugInfo;
-  bool optimize;
+  bool debugInfo;            // --spirv-debug-info
+  bool nonSemanticDebugInfo; // --spirv-non-semantic-debug-info
+  bool optimize;             // --spirv-optimize
 } DenoxSpirvOptions;
 
 typedef struct {
-  unsigned int dnxVersion;
-  bool debugInfo;
-  bool quite;
-  bool verbose;
-  uint32_t optimizationLevel;
-  size_t maxSearchStates;
-  uint32_t jobs;
+  bool quite;                 // --quite
+  bool verbose;               // --verbose
+  uint32_t optimizationLevel; // --opt,--optimization-level
+  size_t maxSearchStates;     // --max-search-states
+  uint32_t jobs;              // -j,--jobs
 } DenoxOptions;
 
 typedef struct {
-  uint32_t minSamples;
-  uint32_t maxSamples;
-  float maxRelativeError;
-  bool checkpoint;
-  uint32_t batchSize;
+  uint32_t minSamples;          // --min-samples
+  uint32_t maxSamples;          // --max-samples
+  float maxRelativeError;       // --relative-error
+  uint32_t batchSize;           // --batch-size
+  const char *pTimingCachePath; // --db
 } DenoxBenchOptions;
 
 typedef struct {
-  void *vkInstance;
-  void *vkPhysicalDevice;
-  void *vkDevive;
-  uint32_t queueFamily;
-  void *vkQueue;
-  void *vmaAllocator;
-  const char *pTimingCachePath; // --db
-} DenoxVkContext;
+  const void *pOnnx; // <ONNX>
+  size_t onnxSize;   // size of onnx in bytes.
 
-typedef struct {
-  void *pOnnx;
-  size_t onnxSize;
+  // NOTE: nullptr -> default
+  const char *pDeviceName; // vulkan device name (may be a glob reggex)
   DenoxOptions *pOptions;
-  DenoxDeviceInfo *pDeviceInfo;
-  DenoxVkContext *pVkContext;
   DenoxDescriptorPolicies *pDescriptorPolicy;
   DenoxFeatures *pFeatures;
   DenoxSpirvOptions *pSpirvOptions;
+
   uint32_t interfaceCount;
   DenoxInterfaceTensorDescriptor *pInterfaces;
+
   uint32_t assumptionCount;
   DenoxSymbolSpec *pAssumption;
+
   DenoxBenchOptions *pBenchOptions;
 } DenoxCompileInfo;
 
-extern "C" void denox_compile(DenoxCompileInfo *info, void **ppDnx,
-                              size_t *pSize);
-extern "C" void denox_free_dnx();
+typedef void (*DenoxPFNwrite)(void* pUser, void* pDnx, size_t dnxSize);
+
+extern "C" int denox_compile(DenoxCompileInfo *info, void* pUser, DenoxPFNwrite write);

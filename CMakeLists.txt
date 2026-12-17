@@ -58,5 +58,13 @@ add_subdirectory(sandbox)
 
 install(DIRECTORY
   ${PROJECT_BINARY_DIR}/share/denox
-    DESTINATION share
+  DESTINATION share
+  COMPONENT denox
+)
+
+install(DIRECTORY
+  ${PROJECT_BINARY_DIR}/share/denox
+  DESTINATION share
+  COMPONENT denox-capi
+  EXCLUDE_FROM_ALL
 )
