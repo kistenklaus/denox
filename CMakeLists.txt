@@ -53,9 +53,10 @@ add_subdirectory(database)
 add_subdirectory(runtime)
 add_subdirectory(compiler)
 add_subdirectory(cli)
+add_subdirectory(clib)
 add_subdirectory(sandbox)
 
 install(DIRECTORY
-    ${CMAKE_BINARY_DIR}/share/denox
+  ${PROJECT_BINARY_DIR}/share/denox
     DESTINATION share
 )

@@ -39,7 +39,7 @@ foreach(shader IN LISTS ASSET_FILES)
         POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${shader}
-                ${CMAKE_BINARY_DIR}/share/denox/compiler/${rel}
+                ${PROJECT_BINARY_DIR}/share/denox/compiler/${rel}
         VERBATIM
     )
 endforeach()

@@ -77,7 +77,7 @@ find_package(Git QUIET)
 
 set(DENOX_GIT_COMMIT_HASH "unknown")
 
-if(GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
+if(GIT_FOUND AND EXISTS "${PROJECT_SOURCE_DIR}/.git")
     execute_process(
         COMMAND ${GIT_EXECUTABLE} rev-parse --short=12 HEAD
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}

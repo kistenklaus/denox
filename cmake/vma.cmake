@@ -1,10 +1,10 @@
 include_guard(GLOBAL)
 
 set(VMA_IMPL
-    ${CMAKE_BINARY_DIR}/generated/vma.cpp
+  ${PROJECT_BINARY_DIR}/generated/vma.cpp
 )
 
-file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated)
+file(MAKE_DIRECTORY ${PROJECT_BINARY_DIR}/generated)
 
 configure_file(
     ${PROJECT_SOURCE_DIR}/cmake/vma.cpp.in
